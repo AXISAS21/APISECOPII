@@ -1,0 +1,123 @@
+name: SECOP II — Agente de Oportunidades
+
+on:
+  schedule:
+    # Ejecuta 4 veces al día: 7am, 12pm, 5pm, 10pm (hora Colombia = UTC-5)
+    - cron: "0 12,17,22,3 * * *"
+  workflow_dispatch:
+    # Permite ejecución manual desde la UI de GitHub
+    inputs:
+      sector:
+        description: "Sector a buscar (sobrescribe config)"
+        required: false
+        default: ""
+      zona:
+        description: "Zona geográfica (ej: Bogotá D.C.,Santander)"
+        required: false
+        default: ""
+      force_notify:
+        description: "Forzar notificación aunque no haya nuevos procesos"
+        type: boolean
+        default: false
+
+env:
+  PYTHON_VERSION: "3.11"
+  STATE_GIST_FILENAME: "secop_state.json"
+
+jobs:
+  buscar-oportunidades:
+    name: Buscar y alertar oportunidades SECOP II
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      # ── 1. Checkout del repositorio ─────────────────────────────────────────
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      # ── 2. Configurar Python ────────────────────────────────────────────────
+      - name: Configurar Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      # ── 3. Instalar dependencias Python ─────────────────────────────────────
+      - name: Instalar dependencias
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ── 4. Instalar Playwright + Chromium headless ───────────────────────────
+      - name: Instalar Playwright y Chromium
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      # ── 5. Descargar estado previo (IDs ya notificados) ─────────────────────
+      #    Usamos GitHub Gist como almacenamiento de estado persistente.
+      #    Si el Gist no existe aún, el script lo crea automáticamente.
+      - name: Descargar estado previo desde Gist
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+        run: |
+          python src/state_manager.py download
+
+      # ── 6. Ejecutar el agente scraper ────────────────────────────────────────
+      - name: Ejecutar agente SECOP II
+        env:
+          # API Keys
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Configuración de búsqueda (desde secrets o inputs manuales)
+          SECOP_SECTOR: ${{ github.event.inputs.sector || secrets.SECOP_SECTOR }}
+          SECOP_ZONAS: ${{ github.event.inputs.zona || secrets.SECOP_ZONAS }}
+          SECOP_KEYWORDS: ${{ secrets.SECOP_KEYWORDS }}
+          SECOP_MODALIDAD: ${{ secrets.SECOP_MODALIDAD }}
+          SECOP_CUANTIA_MIN: ${{ secrets.SECOP_CUANTIA_MIN }}
+          SECOP_SCORE_MIN: ${{ secrets.SECOP_SCORE_MIN }}
+          # Configuración de alertas
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Control de ejecución
+          FORCE_NOTIFY: ${{ github.event.inputs.force_notify }}
+        run: |
+          python src/agent.py
+
+      # ── 7. Guardar estado actualizado en Gist ────────────────────────────────
+      - name: Guardar estado actualizado en Gist
+        if: always()
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+        run: |
+          python src/state_manager.py upload
+
+      # ── 8. Subir reporte como artefacto del workflow ─────────────────────────
+      - name: Subir reporte de oportunidades
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-secop-${{ github.run_number }}
+          path: |
+            state/oportunidades_encontradas.json
+            state/secop_run.log
+          retention-days: 30
+
+      # ── 9. Notificar fallo del workflow ──────────────────────────────────────
+      - name: Notificar fallo por email
+        if: failure()
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+        run: |
+          python src/notify.py --mode error --message "El agente SECOP II falló en la ejecución #${{ github.run_number }}. Revisar logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
